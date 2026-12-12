@@ -1,11 +1,21 @@
 """Session persistence, login preferences, and interactive authentication."""
 
+import codecs
 import getpass
 import json
 import logging
 import os
+import re
+import shlex
+import sys
 from pathlib import Path
 from typing import Optional
+from urllib.parse import parse_qs, urlparse
+
+try:
+    import termios
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    termios = None
 
 from personalcapital.personalcapital import (
     LoginFailedException,
@@ -362,34 +372,386 @@ def parse_csrf(value: str) -> str:
     return text
 
 
+_BRACKETED_PASTE_MARKERS = ("\x1b[200~", "\x1b[201~")
+_CURL_DATA_FLAGS = (
+    "-d",
+    "--data",
+    "--data-raw",
+    "--data-binary",
+    "--data-ascii",
+    "--data-urlencode",
+)
+_CURL_COOKIE_FLAGS = ("-b", "--cookie")
+_CURL_HEADER_FLAGS = ("-H", "--header")
+_CURL_SKIP_VALUE_FLAGS = ("-e", "--referer")
+_ANSI_C_SIMPLE_ESCAPES = {
+    "'": "'",
+    '"': '"',
+    "\\": "\\",
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+}
+
+
+def is_curl_command(text: str) -> bool:
+    """Return True if text looks like a pasted cURL command."""
+    stripped = text.lstrip()
+    for marker in _BRACKETED_PASTE_MARKERS:
+        stripped = stripped.replace(marker, "")
+    return bool(re.match(r"(?i)^curl(?:\.exe)?(?:\s|$)", stripped.lstrip()))
+
+
+def _decode_ansi_c_string(text: str, start: int) -> tuple[str, int]:
+    """Decode a bash $'...' string starting just after $'. Returns (decoded, next_index)."""
+    out: list[str] = []
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            return "".join(out), i + 1
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in _ANSI_C_SIMPLE_ESCAPES:
+                out.append(_ANSI_C_SIMPLE_ESCAPES[nxt])
+                i += 2
+                continue
+            if nxt == "x" and i + 3 < n and all(c in "0123456789abcdefABCDEF" for c in text[i + 2:i + 4]):
+                out.append(chr(int(text[i + 2:i + 4], 16)))
+                i += 4
+                continue
+            if nxt == "u" and i + 5 < n and all(c in "0123456789abcdefABCDEF" for c in text[i + 2:i + 6]):
+                out.append(chr(int(text[i + 2:i + 6], 16)))
+                i += 6
+                continue
+            if nxt == "U" and i + 9 < n and all(c in "0123456789abcdefABCDEF" for c in text[i + 2:i + 10]):
+                out.append(chr(int(text[i + 2:i + 10], 16)))
+                i += 10
+                continue
+            out.append("\\")
+            out.append(nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    raise ValueError("Unterminated $'...' string in cURL command.")
+
+
+def _normalize_posix_curl(text: str) -> str:
+    """Convert POSIX line continuations and bash $'...' quoting for shlex.split."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    i += 2
+                    continue
+                if text[i + 1:i + 3] == "\r\n":
+                    i += 3
+                    continue
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] == "\n":
+                    i += 2
+                    continue
+                if text[i + 1:i + 3] == "\r\n":
+                    i += 3
+                    continue
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "'":
+                decoded, i = _decode_ansi_c_string(text, i + 2)
+                out.append("'" + decoded.replace("'", "'\"'\"'") + "'")
+                continue
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _tokenize_curl(text: str) -> list[str]:
+    """Split a POSIX or Windows cmd 'Copy as cURL' command into argv tokens."""
+    cleaned = text
+    for marker in _BRACKETED_PASTE_MARKERS:
+        cleaned = cleaned.replace(marker, "")
+    cleaned = cleaned.strip()
+
+    # Windows DevTools "Copy as cURL (cmd)" uses ^ for line continuations and escapes.
+    if re.search(r"\^[ \t]*\r?\n", cleaned) or re.match(r'(?i)^curl(?:\.exe)?\s+\^"', cleaned):
+        cleaned = re.sub(r"\^[ \t]*\r?\n", " ", cleaned)
+        cleaned = re.sub(r"\^(.)", r"\1", cleaned)
+    else:
+        cleaned = _normalize_posix_curl(cleaned)
+
+    try:
+        return shlex.split(cleaned, posix=True)
+    except ValueError as e:
+        raise ValueError(f"Could not parse cURL command: {e}") from e
+
+
+def _match_flag_value(
+    tokens: list[str], index: int, flags: tuple[str, ...]
+) -> tuple[Optional[str], int]:
+    """Match a curl option and return (value, next_index), or (None, index) if unmatched."""
+    tok = tokens[index]
+    for flag in flags:
+        if tok == flag:
+            if index + 1 >= len(tokens):
+                return "", index + 1
+            return tokens[index + 1], index + 2
+        if flag.startswith("--") and tok.startswith(flag + "="):
+            return tok[len(flag) + 1:], index + 1
+        if len(flag) == 2 and flag.startswith("-") and tok.startswith(flag) and len(tok) > 2:
+            return tok[2:], index + 1
+    return None, index
+
+
+def _extract_csrf_from_data(data_parts: list[str]) -> str:
+    """Pull the csrf field from form-encoded or JSON cURL data payloads."""
+    form_parts: list[str] = []
+    for part in data_parts:
+        stripped = part.strip()
+        if stripped.startswith("{"):
+            try:
+                body = json.loads(stripped)
+            except Exception:
+                body = None
+            if isinstance(body, dict):
+                val = body.get("csrf")
+                if isinstance(val, str) and val.strip():
+                    return parse_csrf(val)
+            continue
+        form_parts.append(part)
+
+    if form_parts:
+        parsed = parse_qs("&".join(form_parts), keep_blank_values=False)
+        for key in ("csrf", "CSRF"):
+            values = parsed.get(key)
+            if values and values[-1].strip():
+                return parse_csrf(values[-1])
+    return ""
+
+
+def parse_curl_command(text: str) -> tuple[dict, str]:
+    """
+    Extract Empower session cookies and CSRF token from a browser "Copy as cURL" command.
+
+    Supports POSIX (Chrome, Firefox, Safari) and Windows cmd cURL formats.
+    Drops Cloudflare cookies via parse_cookie_header.
+    """
+    tokens = _tokenize_curl(text)
+    if not tokens or tokens[0].lower() not in ("curl", "curl.exe"):
+        raise ValueError("Input does not look like a cURL command.")
+
+    cookies: dict[str, str] = {}
+    data_parts: list[str] = []
+    urls: list[str] = []
+
+    i = 1
+    while i < len(tokens):
+        header_val, next_i = _match_flag_value(tokens, i, _CURL_HEADER_FLAGS)
+        if header_val is not None:
+            name, sep, value = header_val.partition(":")
+            if sep and name.strip().lower() == "cookie":
+                cookies.update(parse_cookie_header(value))
+            i = next_i
+            continue
+
+        cookie_val, next_i = _match_flag_value(tokens, i, _CURL_COOKIE_FLAGS)
+        if cookie_val is not None:
+            cookies.update(parse_cookie_header(cookie_val))
+            i = next_i
+            continue
+
+        data_val, next_i = _match_flag_value(tokens, i, _CURL_DATA_FLAGS)
+        if data_val is not None:
+            data_parts.append(data_val)
+            i = next_i
+            continue
+
+        url_val, next_i = _match_flag_value(tokens, i, ("--url",))
+        if url_val is not None:
+            urls.append(url_val)
+            i = next_i
+            continue
+
+        skip_val, next_i = _match_flag_value(tokens, i, _CURL_SKIP_VALUE_FLAGS)
+        if skip_val is not None:
+            i = next_i
+            continue
+
+        tok = tokens[i]
+        if tok.startswith(("http://", "https://")):
+            urls.append(tok)
+        i += 1
+
+    if not cookies:
+        raise ValueError(
+            "No Empower cookies found in the cURL command. "
+            "Copy a /api/ request (for example getAccounts2) made while signed in."
+        )
+
+    csrf = _extract_csrf_from_data(data_parts)
+    if not csrf:
+        for url in urls:
+            query = parse_qs(urlparse(url).query, keep_blank_values=False)
+            values = query.get("csrf")
+            if values and values[-1].strip():
+                csrf = parse_csrf(values[-1])
+                break
+
+    if not csrf:
+        raise ValueError(
+            "No csrf token found in the cURL command. "
+            "Copy a POST /api/ request (for example getAccounts2 or getAccounts) that includes form data."
+        )
+
+    return cookies, csrf
+
+
+def _read_hidden_block() -> str:
+    """
+    Read pasted input without echoing it to the terminal.
+
+    When stdin is piped, reads all of stdin. When stdin is a TTY, reads with
+    echo disabled and canonical mode off (so long Cookie headers are not
+    truncated at the OS line-buffer limit) until a blank line or Ctrl-D.
+    """
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+
+    if termios is None:  # pragma: no cover - non-POSIX fallback
+        lines: list[str] = []
+        while True:
+            line = sys.stdin.readline()
+            if not line or not line.strip():
+                break
+            lines.append(line)
+        return "".join(lines)
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    new_settings = termios.tcgetattr(fd)
+    # Disable ICRNL (so pasted \r\n is not doubled into \n\n by the kernel),
+    # ECHO (keep secrets off screen), and ICANON (avoid 1024/4096-byte kernel
+    # line truncation on long Cookie headers). Keep ISIG so Ctrl-C works.
+    new_settings[0] &= ~termios.ICRNL
+    new_settings[3] &= ~(termios.ECHO | termios.ICANON)
+    new_settings[6][termios.VMIN] = 1
+    new_settings[6][termios.VTIME] = 0
+
+    buf: list[str] = []
+    prev_cr = False
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    termios.tcsetattr(fd, termios.TCSADRAIN, new_settings)
+    try:
+        while True:
+            raw = os.read(fd, 4096)
+            if not raw:
+                text = decoder.decode(b"", final=True)
+            else:
+                text = decoder.decode(raw, final=False)
+            done = False
+            for ch in text:
+                if ch == "\x04":  # Ctrl-D
+                    done = True
+                    break
+                if ch == "\n" and prev_cr:
+                    prev_cr = False
+                    continue
+                prev_cr = ch == "\r"
+                if ch in ("\r", "\n"):
+                    if not buf or buf[-1] == "\n":
+                        done = True
+                        break
+                    buf.append("\n")
+                elif ch in ("\x7f", "\x08"):
+                    if buf and buf[-1] != "\n":
+                        buf.pop()
+                else:
+                    buf.append(ch)
+            if done or not raw:
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+    print()
+    return "".join(buf)
+
+
 def paste_auth() -> None:
     """
     Save a session copied from a browser where you signed in to Empower.
 
-    For machines where the scripted login is blocked. Prompts for the Cookie
-    header and CSRF token of any /api/ request, without echoing them, then
-    checks the session the same way a normal login does.
+    Accepts a "Copy as cURL" command (pasted interactively or piped on stdin)
+    so cookies and CSRF token are imported in one step. Also accepts a raw
+    Cookie header followed by a CSRF prompt. Validates the session before
+    keeping it.
     """
-    print("Sign in at empower.com in a browser and complete 2FA.")
-    print("Open developer tools → Network, click any request to /api/ (for")
-    print("example getAccounts), and copy:")
-    print("  1. the Cookie request header")
-    print("  2. the csrf field from the request's form data")
-    print("Input is hidden.\n")
+    interactive = sys.stdin.isatty()
+    if interactive:
+        print("Sign in at empower.com in a browser and complete 2FA.")
+        print("Open developer tools → Network, right-click any /api/ request (for")
+        print('example getAccounts2), and choose "Copy as cURL".')
+        print("Paste it below, then press Enter on a blank line (or Ctrl-D).")
+        print("Tip: you can also pipe it: pbpaste | personal-capital-connector auth --paste")
+        print("Input is hidden.\n")
 
-    cookies = parse_cookie_header(getpass.getpass("Cookie header: "))
-    if not cookies:
-        raise ValueError("No Empower cookies found in what was pasted.")
-    csrf = parse_csrf(getpass.getpass("csrf: "))
-    if not csrf:
-        raise ValueError("CSRF token is required.")
+    raw = _read_hidden_block()
+    if not raw.strip():
+        raise ValueError("Nothing was pasted.")
+
+    if is_curl_command(raw):
+        cookies, csrf = parse_curl_command(raw)
+    else:
+        lines = [line for line in raw.splitlines() if line.strip()]
+        cookies = parse_cookie_header(lines[0])
+        if not cookies:
+            raise ValueError("No Empower cookies found in what was pasted.")
+        if len(lines) >= 2:
+            csrf = parse_csrf(lines[1])
+        elif interactive:
+            csrf = parse_csrf(getpass.getpass("csrf: "))
+        else:
+            csrf = ""
+        if not csrf:
+            raise ValueError("CSRF token is required.")
 
     save_session(cookies, csrf)
     if create_authenticated_client() is None:
         clear_session()
         raise RuntimeError(
-            "Empower did not accept the pasted session. Check that you copied the "
-            "Cookie header and csrf from the same /api/ request, while signed in."
+            "Empower did not accept the pasted session. Check that you copied a "
+            "recent /api/ request while signed in."
         )
     print(f"✓ Session saved to {SESSION_FILE}")
     print("✓ Session validated successfully")

@@ -34,7 +34,7 @@ def main() -> None:
     auth_cmd.add_argument(
         "--paste",
         action="store_true",
-        help="Save a session copied from a browser where you signed in (for blocked logins)",
+        help='Import a browser session via "Copy as cURL" or a Cookie header (for blocked logins)',
     )
 
     prefs_cmd = sub.add_parser("prefs", help="Show or change the saved login preferences")

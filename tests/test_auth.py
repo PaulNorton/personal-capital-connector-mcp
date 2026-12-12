@@ -675,20 +675,301 @@ class TestParseCsrf:
         assert auth_module.parse_csrf(pasted) == "abc-123"
 
 
+class TestIsCurlCommand:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2'",
+            "  CURL -X POST https://example.com",
+            "curl.exe \"https://example.com\"",
+            "\x1b[200~curl 'https://example.com'\x1b[201~",
+        ],
+    )
+    def test_recognizes_curl_commands(self, text):
+        assert auth_module.is_curl_command(text) is True
+
+    @pytest.mark.parametrize("text", ["Cookie: PMData=1", "PMData=1", "curl_tok=1", "   "])
+    def test_rejects_non_curl_input(self, text):
+        assert auth_module.is_curl_command(text) is False
+
+
+class TestParseCurlCommand:
+    def test_parses_firefox_posix_curl(self):
+        cmd = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' \\\n"
+            "  -X POST \\\n"
+            "  -H 'User-Agent: Mozilla/5.0' \\\n"
+            "  -H 'Cookie: JSESSIONID=j1; PMData=p1; cf_clearance=drop; __cf_bm=drop2' \\\n"
+            "  --data-raw 'lastServerChangeId=-1&csrf=tok-123&apiClient=WEB'\n"
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"JSESSIONID": "j1", "PMData": "p1"}
+        assert csrf == "tok-123"
+
+    def test_parses_chrome_dash_b_cookies(self):
+        cmd = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' \\\n"
+            "  -H 'accept: */*' \\\n"
+            "  -b 'PMData=p1; root-session-cookie=r1; _cfuvid=drop' \\\n"
+            "  --data-raw 'csrf=tok-chrome&apiClient=WEB' \\\n"
+            "  --compressed"
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"PMData": "p1", "root-session-cookie": "r1"}
+        assert csrf == "tok-chrome"
+
+    def test_parses_safari_long_flags_and_equals_syntax(self):
+        cmd = (
+            "curl --url='https://pc-api.empower-retirement.com/api/newaccount/getAccounts' \\\n"
+            "  --cookie='PMData=p1' \\\n"
+            "  --data='csrf=tok-safari'"
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"PMData": "p1"}
+        assert csrf == "tok-safari"
+
+    def test_merges_multiple_cookie_and_data_flags(self):
+        cmd = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' "
+            "-H'Cookie: a=1' -b'b=2' -d'apiClient=WEB' -d'csrf=tok-multi'"
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"a": "1", "b": "2"}
+        assert csrf == "tok-multi"
+
+    def test_decodes_bash_ansi_c_quoting(self):
+        cmd = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' \\\n"
+            "  -H $'Cookie: PMData=it\\'s; other=ok' \\\n"
+            "  --data-raw $'lastServerChangeId=-1\\x26csrf=tok\\u002dansi'"
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"PMData": "it's", "other": "ok"}
+        assert csrf == "tok-ansi"
+
+    def test_parses_windows_chrome_cmd_curl(self):
+        cmd = (
+            'curl ^"https://pc-api.empower-retirement.com/api/newaccount/getAccounts2^" ^\r\n'
+            '  -H ^"accept: */*^" ^\r\n'
+            '  -b ^"JSESSIONID=j1; PMData=p1; cf_clearance=drop^" ^\r\n'
+            '  --data-raw ^"lastServerChangeId=-1^&csrf=tok-win^&apiClient=WEB^"'
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"JSESSIONID": "j1", "PMData": "p1"}
+        assert csrf == "tok-win"
+
+    def test_parses_windows_firefox_cmd_curl(self):
+        cmd = (
+            'curl "https://pc-api.empower-retirement.com/api/newaccount/getAccounts2" ^\n'
+            '  -H "Cookie: PMData=p1" ^\n'
+            '  --data-raw "lastServerChangeId=-1^&csrf=tok-ffwin"'
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"PMData": "p1"}
+        assert csrf == "tok-ffwin"
+
+    def test_extracts_csrf_from_json_body(self):
+        cmd = (
+            "curl 'https://pc-api.empower-retirement.com/api/foo' "
+            "-H 'Cookie: PMData=p1' "
+            "--data-raw '{\"csrf\": \"tok-json\"}'"
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"PMData": "p1"}
+        assert csrf == "tok-json"
+
+    def test_falls_back_to_url_query_csrf_and_ignores_referer(self):
+        cmd = (
+            "curl 'https://pc-api.empower-retirement.com/api/foo?csrf=tok-query' "
+            "-e 'https://example.com/?csrf=wrong' "
+            "-H 'Referer: https://example.com/?csrf=wrong2' "
+            "-H 'Cookie: PMData=p1'"
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"PMData": "p1"}
+        assert csrf == "tok-query"
+
+    def test_strips_bracketed_paste_markers(self):
+        cmd = (
+            "\x1b[200~curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' "
+            "-H 'Cookie: PMData=p1' --data-raw 'csrf=tok-bp'\x1b[201~"
+        )
+        cookies, csrf = auth_module.parse_curl_command(cmd)
+        assert cookies == {"PMData": "p1"}
+        assert csrf == "tok-bp"
+
+    def test_missing_cookies_raises_clear_error(self):
+        cmd = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' "
+            "-H 'Cookie: cf_clearance=only-cf' --data-raw 'csrf=tok'"
+        )
+        with pytest.raises(ValueError, match="No Empower cookies"):
+            auth_module.parse_curl_command(cmd)
+
+    def test_missing_csrf_raises_without_echoing_body(self):
+        cmd = (
+            "curl 'https://pc-api.empower-retirement.com/api/auth/multiauth/noauth/authenticate' "
+            "-H 'Cookie: PMData=p1' "
+            "--data-raw '{\"userName\":\"u\",\"password\":\"super-secret-pw\"}'"
+        )
+        with pytest.raises(ValueError, match="No csrf token") as err:
+            auth_module.parse_curl_command(cmd)
+        assert "super-secret-pw" not in str(err.value)
+
+    def test_unterminated_quote_raises(self):
+        with pytest.raises(ValueError, match="Could not parse cURL"):
+            auth_module.parse_curl_command("curl 'https://example.com")
+
+    def test_unterminated_ansi_c_string_raises(self):
+        with pytest.raises(ValueError, match="Unterminated"):
+            auth_module.parse_curl_command("curl -H $'Cookie: a=1")
+
+
+class TestReadHiddenBlock:
+    def test_reads_piped_stdin_without_truncation(self, monkeypatch):
+        import io
+
+        big = "curl 'https://example.com' -H 'Cookie: PMData=" + ("x" * 6000) + "' -d 'csrf=tok'"
+        monkeypatch.setattr(auth_module.sys, "stdin", io.StringIO(big))
+        assert auth_module._read_hidden_block() == big
+
+    def test_reads_long_multiline_paste_from_pty_with_echo_off(self, monkeypatch):
+        import os
+        import pty
+        import termios
+        import threading
+
+        master_fd, slave_fd = pty.openpty()
+        long_cookie = "x" * 5000
+        payload = (
+            f"curl 'https://example.com' \\\r\n"
+            f"  -H 'Cookie: PMData={long_cookie}' \\\r\n"
+            f"  --data-raw 'csrf=tok'\r\n\r\n"
+        ).encode()
+
+        ready = threading.Event()
+        real_tcsetattr = termios.tcsetattr
+
+        def wrapped_tcsetattr(fd, when, attrs):
+            real_tcsetattr(fd, when, attrs)
+            if not (attrs[3] & termios.ICANON):
+                ready.set()
+
+        def feed():
+            ready.wait(timeout=2)
+            view = memoryview(payload)
+            while view:
+                written = os.write(master_fd, view)
+                view = view[written:]
+
+        try:
+            slave_file = os.fdopen(slave_fd, "r", closefd=False)
+            before_iflag, before_lflag = termios.tcgetattr(slave_fd)[0], termios.tcgetattr(slave_fd)[3]
+            monkeypatch.setattr(auth_module.sys, "stdin", slave_file)
+            monkeypatch.setattr(auth_module.termios, "tcsetattr", wrapped_tcsetattr)
+            writer = threading.Thread(target=feed)
+            writer.start()
+            result = auth_module._read_hidden_block()
+            writer.join(timeout=2)
+            after_iflag, after_lflag = termios.tcgetattr(slave_fd)[0], termios.tcgetattr(slave_fd)[3]
+            slave_file.close()
+        finally:
+            os.close(master_fd)
+            os.close(slave_fd)
+
+        assert long_cookie in result
+        assert "csrf=tok" in result
+        assert (after_iflag, after_lflag) == (before_iflag, before_lflag)
+
+    def test_pty_stops_on_ctrl_d_and_handles_backspace(self, monkeypatch):
+        import os
+        import pty
+        import termios
+        import threading
+
+        master_fd, slave_fd = pty.openpty()
+        ready = threading.Event()
+        real_tcsetattr = termios.tcsetattr
+
+        def wrapped_tcsetattr(fd, when, attrs):
+            real_tcsetattr(fd, when, attrs)
+            if not (attrs[3] & termios.ICANON):
+                ready.set()
+
+        def feed():
+            ready.wait(timeout=2)
+            os.write(master_fd, b"abc\x7fd\x04")
+
+        try:
+            slave_file = os.fdopen(slave_fd, "r", closefd=False)
+            monkeypatch.setattr(auth_module.sys, "stdin", slave_file)
+            monkeypatch.setattr(auth_module.termios, "tcsetattr", wrapped_tcsetattr)
+            writer = threading.Thread(target=feed)
+            writer.start()
+            result = auth_module._read_hidden_block()
+            writer.join(timeout=2)
+            slave_file.close()
+        finally:
+            os.close(master_fd)
+            os.close(slave_fd)
+
+        assert result == "abd"
+
+
 @pytest.fixture
 def pasted(monkeypatch):
-    """Script the hidden answers getpass returns, in order."""
+    """Feed pasted input to paste_auth (first block via _read_hidden_block, optional csrf via getpass)."""
 
-    def _set(*replies):
-        queued = list(replies)
-        monkeypatch.setattr(auth_module.getpass, "getpass", lambda prompt="": queued.pop(0))
+    def _set(block, csrf=None, *, interactive=True):
+        import io
+
+        class FakeStdin(io.StringIO):
+            def isatty(self):
+                return interactive
+
+        monkeypatch.setattr(auth_module.sys, "stdin", FakeStdin(block))
+        monkeypatch.setattr(auth_module, "_read_hidden_block", lambda: block)
+        if csrf is not None:
+            monkeypatch.setattr(auth_module.getpass, "getpass", lambda prompt="": csrf)
 
     return _set
 
 
 class TestPasteAuth:
-    def test_saves_the_pasted_session(self, session_file, prefs_file, pasted, monkeypatch):
+    def test_saves_a_pasted_curl_command(self, session_file, prefs_file, pasted, monkeypatch):
+        curl = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' \\\n"
+            "  -H 'Cookie: PMData=s1; cf_clearance=cf' \\\n"
+            "  --data-raw 'lastServerChangeId=-1&csrf=tok&apiClient=WEB'"
+        )
+        pasted(curl)
+        monkeypatch.setattr(auth_module, "create_authenticated_client", lambda: object())
+        auth_module.paste_auth()
+        assert auth_module.load_session() == ({"PMData": "s1"}, "tok")
+
+    def test_saves_a_piped_curl_command_without_printing_prompt(
+        self, session_file, pasted, monkeypatch, capsys
+    ):
+        curl = (
+            "curl 'https://pc-api.empower-retirement.com/api/newaccount/getAccounts2' "
+            "-b 'PMData=s1' --data-raw 'csrf=tok'"
+        )
+        pasted(curl, interactive=False)
+        monkeypatch.setattr(auth_module, "create_authenticated_client", lambda: object())
+        auth_module.paste_auth()
+        assert auth_module.load_session() == ({"PMData": "s1"}, "tok")
+        out = capsys.readouterr().out
+        assert "Paste it below" not in out
+        assert "Session validated successfully" in out
+
+    def test_saves_the_pasted_raw_cookie_and_csrf(self, session_file, prefs_file, pasted, monkeypatch):
         pasted("Cookie: PMData=s1; cf_clearance=cf", "csrf=tok")
+        monkeypatch.setattr(auth_module, "create_authenticated_client", lambda: object())
+        auth_module.paste_auth()
+        assert auth_module.load_session() == ({"PMData": "s1"}, "tok")
+
+    def test_saves_piped_two_line_cookie_and_csrf(self, session_file, pasted, monkeypatch):
+        pasted("Cookie: PMData=s1\ncsrf=tok\n", interactive=False)
         monkeypatch.setattr(auth_module, "create_authenticated_client", lambda: object())
         auth_module.paste_auth()
         assert auth_module.load_session() == ({"PMData": "s1"}, "tok")
@@ -704,6 +985,12 @@ class TestPasteAuth:
         pasted("PMData=stale", "tok")
         monkeypatch.setattr(auth_module, "create_authenticated_client", lambda: None)
         with pytest.raises(RuntimeError, match="did not accept"):
+            auth_module.paste_auth()
+        assert not session_file.exists()
+
+    def test_empty_paste_is_an_error(self, session_file, pasted):
+        pasted("   ")
+        with pytest.raises(ValueError, match="Nothing was pasted"):
             auth_module.paste_auth()
         assert not session_file.exists()
 
