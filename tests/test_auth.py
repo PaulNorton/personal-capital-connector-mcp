@@ -390,13 +390,16 @@ class TestPromptTwoFactorMode:
 class FakeLoginClient:
     """Stand-in for PersonalCapital across a whole interactive_auth run."""
 
-    def __init__(self, needs_two_factor=False):
+    def __init__(self, needs_two_factor=False, login_error=None):
         self.needs_two_factor = needs_two_factor
+        self.login_error = login_error
         self.login_args = None
         self.challenged = None
 
     def login(self, email, password):
         self.login_args = (email, password)
+        if self.login_error:
+            raise self.login_error
         if self.needs_two_factor:
             raise auth_module.RequireTwoFactorException("2fa")
 
@@ -420,8 +423,8 @@ class FakeLoginClient:
 def login_flow(monkeypatch, prefs_file, session_file):
     """Run interactive_auth against a fake Empower that always succeeds."""
 
-    def _install(needs_two_factor=False):
-        pc = FakeLoginClient(needs_two_factor=needs_two_factor)
+    def _install(needs_two_factor=False, login_error=None):
+        pc = FakeLoginClient(needs_two_factor=needs_two_factor, login_error=login_error)
         monkeypatch.setattr(auth_module, "PersonalCapital", lambda: pc)
         monkeypatch.setattr(auth_module.getpass, "getpass", lambda prompt="": "hunter2")
         monkeypatch.setattr(auth_module, "create_authenticated_client", lambda: pc)
@@ -587,6 +590,26 @@ class TestInteractiveAuthPreferences:
         answers("paul@example.com")
         with pytest.raises(RuntimeError):
             auth_module.interactive_auth()
+        assert auth_module.load_prefs() == {}
+
+
+class TestInteractiveAuthLoginFailure:
+    def test_an_empty_failure_says_the_login_was_blocked(self, login_flow, answers):
+        login_flow(login_error=auth_module.LoginFailedException())
+        with pytest.raises(RuntimeError) as err:
+            auth_module.interactive_auth(email="paul@example.com")
+        assert str(err.value) == auth_module.LOGIN_BLOCKED_MESSAGE
+
+    def test_a_failure_with_a_reason_keeps_the_reason(self, login_flow, answers):
+        login_flow(login_error=auth_module.LoginFailedException("Incorrect password."))
+        with pytest.raises(RuntimeError, match="Incorrect password."):
+            auth_module.interactive_auth(email="paul@example.com")
+
+    def test_a_failed_login_saves_nothing(self, login_flow, answers, session_file):
+        login_flow(login_error=auth_module.LoginFailedException())
+        with pytest.raises(RuntimeError):
+            auth_module.interactive_auth(email="paul@example.com")
+        assert not session_file.exists()
         assert auth_module.load_prefs() == {}
 
 

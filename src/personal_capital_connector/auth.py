@@ -7,7 +7,12 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from personalcapital import PersonalCapital, RequireTwoFactorException, TwoFactorVerificationModeEnum
+from personalcapital.personalcapital import (
+    LoginFailedException,
+    PersonalCapital,
+    RequireTwoFactorException,
+    TwoFactorVerificationModeEnum,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +25,17 @@ TWO_FACTOR_MODES = ("sms", "email")
 
 # Typed at any prompt to forget the saved answer behind it.
 FORGET = "-"
+
+# Shown when Empower refuses the login with no reason. The personalcapital
+# library raises a bare LoginFailedException when the identifyUser step gets a
+# non-200 reply, which happens before the password is sent. In practice that
+# reply is a Cloudflare 403, not a wrong password.
+LOGIN_BLOCKED_MESSAGE = (
+    "Empower refused the login before checking your password. "
+    "This is most likely Empower's Cloudflare firewall blocking scripted logins "
+    "(HTTP 403), not a wrong password. Try again later, or check that you can "
+    "sign in at empower.com from this machine."
+)
 
 
 def _write_private(path: Path, payload: str) -> None:
@@ -250,6 +266,10 @@ def interactive_auth(
     try:
         pc.login(email, password)
         print("✓ Logged in (no 2FA required)")
+    except LoginFailedException as e:
+        if str(e).strip():
+            raise RuntimeError(f"Empower rejected the login: {e}") from e
+        raise RuntimeError(LOGIN_BLOCKED_MESSAGE) from e
     except RequireTwoFactorException:
         saved_mode = prefs.get("two_factor_mode")
         if two_factor_mode:
