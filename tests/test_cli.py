@@ -151,6 +151,36 @@ class TestAuth:
         assert "Cancelled." in capsys.readouterr().out
 
 
+class TestAuthPaste:
+    def test_runs_the_paste_flow_instead_of_logging_in(self, argv, capsys, monkeypatch, record_auth):
+        calls = []
+        monkeypatch.setattr(auth_module, "paste_auth", lambda: calls.append(True))
+        argv("auth", "--paste")
+        cli_module.main()
+        assert calls == [True]
+        assert record_auth == {}
+
+    @pytest.mark.parametrize(
+        "extra", [["--email", "a@b.c"], ["--2fa", "sms"], ["-y"], ["--no-remember"]]
+    )
+    def test_cannot_be_combined_with_login_flags(self, argv, extra):
+        argv("auth", "--paste", *extra)
+        with pytest.raises(SystemExit) as exc:
+            cli_module.main()
+        assert exc.value.code == 2
+
+    def test_failure_exits_nonzero_with_the_reason(self, argv, capsys, monkeypatch):
+        def boom():
+            raise RuntimeError("Empower did not accept the pasted session.")
+
+        monkeypatch.setattr(auth_module, "paste_auth", boom)
+        argv("auth", "--paste")
+        with pytest.raises(SystemExit) as exc:
+            cli_module.main()
+        assert exc.value.code == 1
+        assert "did not accept" in capsys.readouterr().out
+
+
 class TestPrefs:
     def test_reports_when_nothing_is_saved(self, argv, prefs_file, capsys):
         argv("prefs")

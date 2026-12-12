@@ -101,6 +101,21 @@ personal-capital-connector auth -y
 
 That leaves only the password, and the 2FA code when one is needed. Anything with no saved value is still prompted for. `--email` and `--2fa` override a saved value for one run, and `--no-remember` logs in without reading or writing preferences at all.
 
+**If the login is blocked — sign in with a browser instead:**
+
+Empower's Cloudflare firewall can refuse the scripted login with HTTP 403. `auth` then reports that Empower refused the login before checking your password. Sign in by hand and give the connector that session:
+
+1. Sign in at empower.com in a browser on any machine and complete 2FA.
+2. Open developer tools → Network and click any request to `/api/`, for example `getAccounts`.
+3. Copy the `Cookie` request header and the `csrf` field from the request's form data.
+4. Run this and paste both at the hidden prompts:
+
+```bash
+uv run --directory {full path to this directory} personal-capital-connector auth --paste
+```
+
+The session is checked before it is saved. Cloudflare's own cookies (`cf_clearance`, `__cf_bm`, and others) are dropped. Repeat these steps when the session expires. `--paste` does not read or change your saved preferences.
+
 **Step 2 — Add to Claude Desktop's MCP settings** (e.g. `~/Library/Application Support/Claude/claude_desktop_config.json`):
 ```json
 {

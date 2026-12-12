@@ -31,6 +31,11 @@ def main() -> None:
         action="store_true",
         help="Ignore the saved preferences and save none this run",
     )
+    auth_cmd.add_argument(
+        "--paste",
+        action="store_true",
+        help="Save a session copied from a browser where you signed in (for blocked logins)",
+    )
 
     prefs_cmd = sub.add_parser("prefs", help="Show or change the saved login preferences")
     prefs_cmd.add_argument("--email", help="Save this email as the login default")
@@ -54,18 +59,25 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "auth":
-        from .auth import interactive_auth
+        from . import auth
+        if args.paste and (
+            args.email or args.two_factor or args.accept_defaults or args.no_remember
+        ):
+            auth_cmd.error("--paste cannot be combined with --email, --2fa, -y, or --no-remember")
         print("=" * 52)
         print("  Personal Capital — Authentication")
         print("=" * 52)
         print()
         try:
-            interactive_auth(
-                email=args.email,
-                two_factor_mode=args.two_factor,
-                remember=not args.no_remember,
-                accept_defaults=args.accept_defaults,
-            )
+            if args.paste:
+                auth.paste_auth()
+            else:
+                auth.interactive_auth(
+                    email=args.email,
+                    two_factor_mode=args.two_factor,
+                    remember=not args.no_remember,
+                    accept_defaults=args.accept_defaults,
+                )
             print("\nAll done! Start the MCP server with: personal-capital-connector")
         except KeyboardInterrupt:
             print("\nCancelled.")

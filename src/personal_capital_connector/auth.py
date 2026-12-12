@@ -33,9 +33,13 @@ FORGET = "-"
 LOGIN_BLOCKED_MESSAGE = (
     "Empower refused the login before checking your password. "
     "This is most likely Empower's Cloudflare firewall blocking scripted logins "
-    "(HTTP 403), not a wrong password. Try again later, or check that you can "
-    "sign in at empower.com from this machine."
+    "(HTTP 403), not a wrong password. Sign in at empower.com in a browser and "
+    "run: personal-capital-connector auth --paste"
 )
+
+# Cookies Cloudflare sets for its own bot checks. A pasted browser session
+# never carries these over: the connector uses only Empower's session cookies.
+CLOUDFLARE_COOKIE_PREFIXES = ("cf_", "__cf", "_cf")
 
 
 def _write_private(path: Path, payload: str) -> None:
@@ -321,3 +325,71 @@ def interactive_auth(
         else:
             print("✓ No preferences kept.")
     return pc
+
+
+# ---------------------------------------------------------------------------
+# Browser session import
+# ---------------------------------------------------------------------------
+
+def parse_cookie_header(header: str) -> dict:
+    """
+    Turn a pasted Cookie request header into a cookie dict.
+
+    Accepts the value with or without a leading "Cookie:". Drops Cloudflare's
+    own cookies, so only Empower's session cookies are saved.
+    """
+    text = header.strip()
+    if text.lower().startswith("cookie:"):
+        text = text[len("cookie:"):]
+    cookies = {}
+    for part in text.split(";"):
+        name, sep, value = part.strip().partition("=")
+        name = name.strip()
+        if not sep or not name:
+            continue
+        if name.lower().startswith(CLOUDFLARE_COOKIE_PREFIXES):
+            continue
+        cookies[name] = value.strip()
+    return cookies
+
+
+def parse_csrf(value: str) -> str:
+    """Accept a pasted CSRF token, with or without a leading "csrf=" or "csrf:"."""
+    text = value.strip().strip("'\"")
+    for prefix in ("csrf=", "csrf:"):
+        if text.lower().startswith(prefix):
+            text = text[len(prefix):].strip().strip("'\"")
+    return text
+
+
+def paste_auth() -> None:
+    """
+    Save a session copied from a browser where you signed in to Empower.
+
+    For machines where the scripted login is blocked. Prompts for the Cookie
+    header and CSRF token of any /api/ request, without echoing them, then
+    checks the session the same way a normal login does.
+    """
+    print("Sign in at empower.com in a browser and complete 2FA.")
+    print("Open developer tools → Network, click any request to /api/ (for")
+    print("example getAccounts), and copy:")
+    print("  1. the Cookie request header")
+    print("  2. the csrf field from the request's form data")
+    print("Input is hidden.\n")
+
+    cookies = parse_cookie_header(getpass.getpass("Cookie header: "))
+    if not cookies:
+        raise ValueError("No Empower cookies found in what was pasted.")
+    csrf = parse_csrf(getpass.getpass("csrf: "))
+    if not csrf:
+        raise ValueError("CSRF token is required.")
+
+    save_session(cookies, csrf)
+    if create_authenticated_client() is None:
+        clear_session()
+        raise RuntimeError(
+            "Empower did not accept the pasted session. Check that you copied the "
+            "Cookie header and csrf from the same /api/ request, while signed in."
+        )
+    print(f"✓ Session saved to {SESSION_FILE}")
+    print("✓ Session validated successfully")

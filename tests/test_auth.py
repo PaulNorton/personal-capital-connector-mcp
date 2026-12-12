@@ -643,3 +643,78 @@ class TestCreateAuthenticatedClient:
         auth_module.save_session({"cookie": "abc"}, "csrf-token")
         fake_pc(response={})
         assert auth_module.create_authenticated_client() is None
+
+
+class TestParseCookieHeader:
+    def test_splits_name_value_pairs(self):
+        assert auth_module.parse_cookie_header("a=1; b=2") == {"a": "1", "b": "2"}
+
+    def test_accepts_a_leading_cookie_label(self):
+        assert auth_module.parse_cookie_header("Cookie: a=1") == {"a": "1"}
+
+    def test_keeps_equals_signs_inside_a_value(self):
+        assert auth_module.parse_cookie_header("tok=abc==; x=1") == {"tok": "abc==", "x": "1"}
+
+    def test_drops_cloudflare_cookies(self):
+        header = "cf_clearance=x; __cf_bm=y; _cfuvid=z; __cflb=w; PMData=keep"
+        assert auth_module.parse_cookie_header(header) == {"PMData": "keep"}
+
+    def test_skips_fragments_without_a_value(self):
+        assert auth_module.parse_cookie_header("junk; ; a=1") == {"a": "1"}
+
+    def test_empty_input_gives_no_cookies(self):
+        assert auth_module.parse_cookie_header("   ") == {}
+
+
+class TestParseCsrf:
+    @pytest.mark.parametrize(
+        "pasted",
+        ["abc-123", "  abc-123\n", "csrf=abc-123", "csrf: abc-123", "'abc-123'", 'csrf="abc-123"'],
+    )
+    def test_extracts_the_token(self, pasted):
+        assert auth_module.parse_csrf(pasted) == "abc-123"
+
+
+@pytest.fixture
+def pasted(monkeypatch):
+    """Script the hidden answers getpass returns, in order."""
+
+    def _set(*replies):
+        queued = list(replies)
+        monkeypatch.setattr(auth_module.getpass, "getpass", lambda prompt="": queued.pop(0))
+
+    return _set
+
+
+class TestPasteAuth:
+    def test_saves_the_pasted_session(self, session_file, prefs_file, pasted, monkeypatch):
+        pasted("Cookie: PMData=s1; cf_clearance=cf", "csrf=tok")
+        monkeypatch.setattr(auth_module, "create_authenticated_client", lambda: object())
+        auth_module.paste_auth()
+        assert auth_module.load_session() == ({"PMData": "s1"}, "tok")
+
+    def test_leaves_preferences_alone(self, session_file, prefs_file, pasted, monkeypatch):
+        auth_module.save_prefs({"email": "paul@example.com"})
+        pasted("PMData=s1", "tok")
+        monkeypatch.setattr(auth_module, "create_authenticated_client", lambda: object())
+        auth_module.paste_auth()
+        assert auth_module.load_prefs() == {"email": "paul@example.com"}
+
+    def test_a_rejected_session_is_not_kept(self, session_file, pasted, monkeypatch):
+        pasted("PMData=stale", "tok")
+        monkeypatch.setattr(auth_module, "create_authenticated_client", lambda: None)
+        with pytest.raises(RuntimeError, match="did not accept"):
+            auth_module.paste_auth()
+        assert not session_file.exists()
+
+    def test_only_cloudflare_cookies_is_an_error(self, session_file, pasted):
+        pasted("cf_clearance=x; __cf_bm=y", "tok")
+        with pytest.raises(ValueError, match="No Empower cookies"):
+            auth_module.paste_auth()
+        assert not session_file.exists()
+
+    def test_a_missing_csrf_is_an_error(self, session_file, pasted):
+        pasted("PMData=s1", "  ")
+        with pytest.raises(ValueError, match="CSRF"):
+            auth_module.paste_auth()
+        assert not session_file.exists()
